@@ -79,11 +79,27 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
   `summary_stat` / `per_class_summary` 由真实数据计算填入；算不出的字段保持 `null`
   并在 `output_contract_values` 里标明 filled/null，便于复核。
 - **严格 JSON**：所有浮点经清洗（NaN/Inf → null），result.json 无 NaN/Infinity。
+- **期刊栏宽导出**：导出 PDF 页面宽钉死为期刊栏宽（`--width double`=183 mm 默认 /
+  `--width single`=89 mm / 任意 mm/cm/in/pt），并从 figure.pdf 的 MediaBox 独立读回，
+  把 `figure_width_requested_mm` / `figure_width_actual_mm` / `figure_width_exact`
+  写入 quality_report.json / result.json，让图件**免二次修补直接进投稿**。
+- **v1.5 运行时适配与自检**：
+  - **SQLite 原生输入**：`--input` 接受 `.sqlite/.sqlite3/.db` 或 case JSON 的 `database`/`sqlite`/`db` 字段，按任务文本点名优先、否则最大表确定性选表，只读读取（`mode=ro`），可用 `--table` 或只读 `--sql`（仅 SELECT/WITH/PRAGMA/EXPLAIN）覆盖，选中的表/查询写入 quality_report.json。
+  - **task.md 自动读取**：JSON case 同级 `task.md` 自动纳入上下文（或 `--task-file`），驱动散点选列顺序、OLS 回归与显著性提示、选表。
+  - **可编辑绘图代码产物**：每次运行把生成图件的绘图代码副本写到输出目录 `plot_code.py`（sha256 记入 quality_report.json / result.json），直接回应「绘图代码 + 图注」的交付要求。
+  - **机器可核验 readability_check**：对每张图检查坐标有限、标签齐全、最小字号、配色亮度对比、PDF 字体嵌入（无 Type-3）、PNG 300 dpi、缺字告警，把 `all_passed`/`failed_checks` 写进 quality_report.json / result.json（失败不隐瞒、不崩溃）。
+  - **全图型真实统计**：散点（Pearson r/p/OLS）、分组（均值/SD/n/min/max + Welch t）、时间序（OLS 斜率/净变化/区间）、分布（描述统计）、分类计数均从真实数据计算并写入 result.json。
+- **CJK 字体确定性嵌入**：标题/列名/分组标签含中日韩字符时，按真实字形覆盖从候选
+  列表（Noto CJK 优先 → 通用/macOS 面）确定性地选第一个能覆盖全部码点的 TrueType，
+  以 Type-42 子集嵌入 PDF（`pdf.fonttype=42`），并记录 `cjk_detected` /
+  `cjk_font_used` / `cjk_font_sha256` / `cjk_glyphs_covered` / `cjk_fallback`
+  到 quality_report.json / result.json。无 CJK 时字体不动、纯 ASCII 图件逐字节不变；
+  有 CJK 但无覆盖字体时仍出图并如实标 `cjk_fallback=true`（不崩溃、不假装）。
 
 ### 3. 交付物（运行时全部落在 /app/output）
 
 `figure.pdf`、`figure.png`(300dpi)、`result.json`（contract-complete）、
-`quality_report.json`、`provenance.json`、`caption.txt`。提交包**只含纯文本**
+`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑绘图代码）。提交包**只含纯文本**
 （SKILL.md / SUBMISSION.md / README.md / scripts/render.py），图件由运行时现场生成，
 符合“submit 包只收文本类文件”的约束。
 
@@ -110,6 +126,36 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
 | Iris | figure_pdf, figure_png, group_means, summary_stat | 2/4 | group_means, summary_stat |
 | Wine | figure_pdf, figure_png, per_class_summary | 2/3 | per_class_summary |
 | Concrete | correlation, figure_pdf, figure_png | 2/3 | correlation |
+
+### 期刊栏宽导出（before=v1.2 任意英寸 → after=v1.3 期刊栏宽）
+
+| 案例 | before 默认图宽 | after 默认（double=183 mm） | after 单栏（single=89 mm） |
+|---|---|---|---|
+| Concrete（散点） | 177.8 mm（7 in，非标准） | 183.0 mm ✓ | 89.0 mm ✓ |
+| Iris（分组 2×2） | 182.9 mm（≈但非标称） | 183.0 mm ✓ | 89.0 mm ✓ |
+| Wine（分组 4×4） | 365.8 mm（超出任何双栏） | 183.0 mm ✓ | 89.0 mm ✓ |
+
+- 出图后从 figure.pdf 的 MediaBox 独立读回页面宽（pt→mm）：3 案例 requested=actual、
+  `figure_width_exact=true`；两次干净运行 sha256 逐字节一致，chart_type 与
+  output_contract 真值回填均无回归（复跑入口：`python3 -B fixed_case_replay/check_journal_export.py`）。
+  其中 Wine 的 before 默认宽 365.8 mm 直接超出任何期刊双栏，v1.3 将其钉为 183 mm，
+  正是「交付的图能否不经二次修补直接进入投稿」这一判定口径的确定性修复。
+
+### CJK 字体嵌入（before=v1.3 DejaVu-only → after=v1.4 覆盖字体）
+
+| 指标（CJK 标题「四组数据分布对比」+ 中文分组名） | before（v1.3） | after（v1.4） |
+|---|---|---|
+| matplotlib「Glyph … missing」告警数 | 24（中文渲染成缺字方框） | 0 |
+| 渲染器是否识别 CJK（`cjk_detected`） | 无此字段（CJK 无感知） | `true` |
+| 选中字体 | DejaVu Sans（无 CJK 字形） | Arial Unicode MS（本机；Noto CJK 优先） |
+| 字形覆盖（`cjk_glyphs_covered`） | — | `true`（独立复检 14/14 码点覆盖） |
+| PDF 字体嵌入 | DejaVu Type-3 轮廓 | Type-42 TrueType 子集（`/FontFile2` 存在） |
+| 失败处理 | 静默出 tofu | 覆盖字体/诚实 `cjk_fallback=true`，永不崩溃 |
+
+- **确定性**：CJK 案例与 3 个 ASCII 固定案例各跑两次，figure.pdf sha256 逐字节一致。
+- **ASCII 零回归**：3 个固定案例（Concrete/Iris/Wine）before(v1.3) 与 after(v1.4) 的
+  figure.pdf **逐字节一致**（无 CJK 时字体不动），chart_type 与 output_contract 真值回填
+  不变（复跑入口：`python3 -B fixed_case_replay/check_cjk.py`）。
 
 - **确定性**：3 案例两次干净运行 figure.pdf sha256 逐字节一致（`MPLCONFIGDIR` 钉死 +
   `metadata={'CreationDate': None}`）。
