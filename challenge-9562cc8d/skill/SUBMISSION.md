@@ -65,6 +65,24 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
 
 ### 2. 确定性渲染器（scripts/render.py）
 
+> **v1.7 单位 / 显著性 / 证据链**：从 case metadata 与任务文本解析数值列单位并写入
+> 轴标目/图注/result.json；任务出现 uncertainty / comparison 线索时自动绘制真实 Welch
+> 显著性括号（仅 p<0.05 的相邻组，组内 <2 样本跳过）；每次运行额外写出
+> `data_snapshot.csv`（实际分析表快照）、`rules.json`（显式规则表）与无时间戳
+> `run_log.jsonl`（步骤日志），sha256 记入 provenance.json / result.json；
+> 提交的 `result.json` 同时含 `figure_elements`（逐元素适用性）与 `verification`
+> （从 data_snapshot 独立重算统计量比对）。
+>
+> **v1.6 运行时硬化**：`SKILL.md` 已把渲染器路径明确为
+> `/skills/weekly-skill/scripts/render.py`（回退为 `SKILL.md` 同级的
+> `scripts/render.py`），并要求先检查 `/input`、`/app` 与
+> `environment/resources.yaml`；`--case-id`/`--title` 缺省时从 case JSON 或
+> `task.md` 标题派生。`output_contract` 支持 JSON Schema（`properties`+`required`）
+> 与带元数据的 wrapper，并回填 `figure_path`/`row_count`/`column_count`/
+> `source_sha256`/`missing_report`/`duplicate_rows` 等真实结构字段。分组图新增
+> 每组图例（含 n）、灰度可辨 marker、面板编号与图上 SD/1.5xIQR 定义；渲染中途
+> 失败会写出 `status:"error"` 的诚实 partial `result.json` 而非伪造成果。
+
 - **逐字节可复现**：固定后端、字体回退、随机种子、排版，且 PDF 元数据钉死
   `CreationDate=None`，两次干净运行产出**逐字节一致**的 figure.pdf（本地实测通过）。
 - **结构感知选型**：`categorical_columns` 识别字符串列与低基数数值 id 列（如 Wine
@@ -99,7 +117,9 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
 ### 3. 交付物（运行时全部落在 /app/output）
 
 `figure.pdf`、`figure.png`(300dpi)、`result.json`（contract-complete）、
-`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑绘图代码）。提交包**只含纯文本**
+`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑绘图代码），
+以及可复算证据链 `data_snapshot.csv`（原始数据快照）、`rules.json`（规则表）、
+`run_log.jsonl`（无时间戳步骤日志）。提交包**只含纯文本**
 （SKILL.md / SUBMISSION.md / README.md / scripts/render.py），图件由运行时现场生成，
 符合“submit 包只收文本类文件”的约束。
 

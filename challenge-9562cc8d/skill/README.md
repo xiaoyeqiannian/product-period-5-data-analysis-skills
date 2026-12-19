@@ -10,6 +10,40 @@
 
 > 本仓库只含纯文本提交内容。图件由运行时现场生成，不预制正式答案。
 
+## v1.7 单位 / 显著性线索 / 可复算证据链（相对 v1.6）
+
+- **单位解析**：从 case metadata（`units` 映射、data dictionary、列描述字典）与任务文本
+  明确短语（`column (unit)`、`column in unit`）解析数值列单位，写入坐标轴标目、图注与
+  `result.json` 的 `units`；解析不到就保持裸列名，不凭列名猜测。
+- **uncertainty / comparison 线索触发真实显著性**：任务文本出现 uncertainty / error bar /
+  standard deviation / confidence interval / compare 等线索时，分组图自动绘制真实两两
+  Welch t 检验括号（仅 p<0.05 的相邻组；组内 <2 样本跳过，不编造）。
+- **可复算证据链**：每次运行额外写出 `data_snapshot.csv`（实际分析表的原始快照）、
+  `rules.json`（显式规则表）与无时间戳的 `run_log.jsonl`（步骤日志），三者 sha256 记入
+  `provenance.json` 与 `result.json` 的 `evidence_files`，逐字节确定。
+- **结果内自检**：`result.json` 新增 `figure_elements`（逐项说明轴/单位/图例/误差线/
+  显著性/色标/面板/比例尺/导出格式的适用性）与 `verification`（从写出的
+  `data_snapshot.csv` 独立重算 Pearson r / group means 并与结果比对）。
+- 修复数值型分组键（如 Wine class=1.0/2.0/3.0）在显著性括号查找时的 str/数值类型错配，
+  ASCII 固定案例与 CJK/缺失/时序探针确定性不回归。
+
+## v1.6 运行时硬化（相对 v1.5.1）
+
+- `SKILL.md` 明确渲染器位于 `SKILL.md` 同级 `scripts/render.py`（Harbor 镜像通常为
+  `/skills/weekly-skill/scripts/render.py`），不再假设当前目录；要求先列 `/input`、
+  `/app` 与 `environment/resources.yaml`，并尽早保存诚实产物。
+- `--case-id` / `--title` 改为可选：缺省时从 case JSON（含嵌套 `case`/`meta`/`task`）
+  或 `task.md` 标题派生真实值；case JSON 支持嵌套数据文件指针与「唯一同级表」兜底，
+  多表歧义时不猜测。
+- `output_contract` 兼容 JSON Schema 风格（`properties` + `required`，允许 `description`
+  等元数据）及带元数据的 wrapper；补全真实结构字段（`figure_path`、`row_count`、
+  `column_count`、`source_sha256`、`missing_report`、`duplicate_rows` 等），算不出的
+  字段保持 `null` 并列入 `output_contract_missing`。
+- 分组图补每组图例（含 n）、灰度可辨的 marker 形状、面板编号与图上误差线定义；
+  `readability_check` 记录 `legend_present` 与 `grayscale_markers_distinct`。
+- 渲染中途失败也会写诚实 partial `result.json`（`status: "error"` + 异常摘要），
+  并以非零退出，不伪造图件或成功状态。
+
 ---
 
 ## 适用场景

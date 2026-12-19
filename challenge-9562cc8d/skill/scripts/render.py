@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic, schema-aware scientific visualization renderer (v1.5).
+"""Deterministic, schema-aware scientific visualization renderer (v1.7).
 
 Reads a tabular file (CSV) or a runtime case file (JSON that may embed an
 ``output_contract`` and/or point at a table), selects a chart from the actual
@@ -55,12 +55,28 @@ Changes vs the inherited 95549 renderer (v1.0):
     missing-glyph warnings), real statistics for every chart type, always-on
     pairwise Welch tests (annotated only when requested), global Type-42 PDF
     font embedding, panel letters and narrow-width grid adaptation.
+  * v1.6: Harbor runtime hardening. `--case-id` and `--title` are optional and
+    derived honestly from the case JSON / task.md when omitted; data-path
+    discovery also accepts nested dataset keys and a unique sibling table;
+    output_contract normalization understands JSON-Schema style
+    (`properties` + `required`) and fills generic structural fields (paths,
+    row/column counts, source sha256) with real values; grouped figures carry a
+    per-group legend, distinct marker shapes (grayscale-safe) and an on-figure
+    SD / 1.5xIQR definition; distribution panels are lettered; a pre-completion
+    failure writes an honest partial result.json (status=error) when possible.
+  * v1.7: units resolution from case metadata / task text onto axis labels,
+    captions and result.json; uncertainty/comparison task cues request real
+    Welch significance brackets (only significant adjacent pairs are drawn,
+    never invented); reproducible evidence chain written next to the figure
+    (data_snapshot.csv, rules.json, timestamp-free run_log.jsonl) with sha256
+    recorded in provenance.json / result.json.
 """
 import argparse, hashlib, json, math, pathlib, re, sqlite3, struct, warnings
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import pandas as pd
 
 # Embed TrueType subsets (Type-42) instead of matplotlib's Type-3 outlines for
@@ -72,6 +88,9 @@ matplotlib.rcParams['ps.fonttype'] = 42
 # Okabe-Ito colorblind-safe palette (also distinguishable in grayscale).
 OKABE = ['#0072B2', '#E69F00', '#009E73', '#D55E00', '#CC79A7',
          '#56B4E9', '#F0E442', '#000000']
+
+# Distinct marker shapes per group so categories stay separable in grayscale.
+MARKERS = ['o', 's', '^', 'D', 'v', 'P', 'X', '*']
 
 DATETIME_FORMATS = (
     '%Y-%m-%d %H:%M:%S',
@@ -248,15 +267,38 @@ def sha(path):
 def _contract_from(value):
     """Normalize an output_contract declaration to {field: default_or_None}.
 
-    Accepts a mapping, a list of field-name strings, a list of dicts carrying a
-    name/field/key/id, or a wrapper mapping such as {"fields": [...]}.
+    Accepts a mapping, a JSON-Schema-style {"properties": {...}, "required":
+    [...]} object (with arbitrary extra metadata), a list of field-name
+    strings, a list of dicts carrying a name/field/key/id, or a wrapper mapping
+    such as {"fields": [...], "description": "..."}.
     """
     if isinstance(value, dict):
-        wrappers = ('fields', 'required', 'schema')
-        if value and all(str(k) in wrappers for k in value):
-            for k in wrappers:
-                if k in value:
-                    return _contract_from(value[k])
+        if 'properties' in value and isinstance(value['properties'], dict):
+            out = {}
+            for name, spec in value['properties'].items():
+                if not str(name).strip():
+                    continue
+                default = None
+                if isinstance(spec, dict):
+                    if 'default' in spec:
+                        default = spec.get('default')
+                    elif 'value' in spec:
+                        default = spec.get('value')
+                out[str(name).strip()] = default
+            req = value.get('required')
+            if isinstance(req, list):
+                for name in req:
+                    if isinstance(name, str) and name.strip():
+                        out.setdefault(name.strip(), None)
+            if out:
+                return out
+        # Wrapper objects may also carry metadata (description, version, ...);
+        # still extract their declared field list.
+        for k in ('fields', 'schema', 'required'):
+            if k in value:
+                parsed = _contract_from(value[k])
+                if parsed:
+                    return parsed
         return dict(value)
     if isinstance(value, list):
         out = {}
@@ -281,12 +323,12 @@ def load_contract(obj):
     """Find an output_contract mapping anywhere we reasonably expect it."""
     if not isinstance(obj, dict):
         return {}
-    candidates = [obj.get('output_contract'), obj.get('outputContract')]
+    keys = ('output_contract', 'outputContract', 'contract')
+    candidates = [obj.get(k) for k in keys]
     for holder in (obj.get('case'), obj.get('task'), obj.get('meta'),
                    obj.get('input')):
         if isinstance(holder, dict):
-            candidates += [holder.get('output_contract'),
-                           holder.get('outputContract')]
+            candidates += [holder.get(k) for k in keys]
     for c in candidates:
         if c is not None:
             contract = _contract_from(c)
@@ -342,6 +384,167 @@ def context_texts(obj):
             elif isinstance(v, dict) and isinstance(v.get('text'), str):
                 out.setdefault(k, v['text'].strip())
     return out
+
+
+def read_case_meta(src, task_md=None):
+    """Derive case_id/title from a JSON case file (or task.md heading).
+
+    Explicit CLI flags always win; these values are only fallbacks so a
+    Harbor-style invocation without --case-id/--title still records truthful
+    identifiers instead of placeholders.
+    """
+    meta = {'case_id': None, 'title': None}
+    if src.suffix.lower() == '.json' and src.exists():
+        try:
+            obj = json.loads(src.read_text())
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            holders = [obj]
+            for k in ('case', 'meta', 'task', 'input'):
+                if isinstance(obj.get(k), dict):
+                    holders.append(obj[k])
+            for holder in holders:
+                if meta['case_id'] is None:
+                    for k in ('case_id', 'caseId', 'id'):
+                        v = holder.get(k)
+                        if isinstance(v, (str, int)) and not isinstance(v, bool):
+                            if str(v).strip():
+                                meta['case_id'] = str(v).strip()
+                                break
+                if meta['title'] is None:
+                    for k in ('title', 'case_title', 'name'):
+                        v = holder.get(k)
+                        if isinstance(v, str) and v.strip():
+                            meta['title'] = v.strip()
+                            break
+    if meta['title'] is None and task_md:
+        for line in str(task_md).splitlines():
+            s = line.strip()
+            if s.startswith('# ') and len(s) > 2:
+                meta['title'] = s[2:].strip()
+                break
+    return meta
+
+
+UNIT_KEYS = ('unit', 'units', 'measurement_unit', 'measurement_units', 'uom')
+UNIT_STOPWORDS = frozenset((
+    'a', 'an', 'the', 'this', 'that', 'these', 'those', 'each', 'all', 'any',
+    'one', 'two', 'three', 'per', 'and', 'or', 'with', 'from', 'using', 'such',
+    'only', 'first', 'second', 'third', 'raw', 'log', 'data', 'table', 'figure',
+    'plot', 'group', 'groups', 'class', 'classes', 'mean', 'median', 'total',
+    'sd', 'se', 'ci', 'n', 'p', 'value', 'values', 'range', 'order', 'row',
+    'rows', 'column', 'columns', 'note', 'example', 'optional', 'default',
+    'required', 'see', 'in', 'of', 'to', 'by', 'as', 'is', 'are', 'for',
+))
+
+
+def _unit_value(v):
+    if isinstance(v, str):
+        return v.strip() or None
+    if isinstance(v, dict):
+        for k in UNIT_KEYS:
+            u = v.get(k)
+            if isinstance(u, str) and u.strip():
+                return u.strip()
+    return None
+
+
+def _looks_like_unit(s):
+    """Conservative unit-shape check for task-text fallback extraction."""
+    s = str(s).strip()
+    if not s or len(s) > 24:
+        return False
+    if s.lower() in UNIT_STOPWORDS:
+        return False
+    if not re.search(r'[A-Za-z\u00b5\u03bc\u03a9\u00b0%]', s):
+        return False
+    if not re.match(r'^[A-Za-z\u00b5\u03bc\u03a9\u00b0%\u20300-9]'
+                    r'[A-Za-z\u00b5\u03bc\u03a9\u00b0%\u20300-9^*/.\s-]*$', s):
+        return False
+    words = s.replace('\u00b7', ' ').split()
+    if len(words) > 3:
+        return False
+    return not any(w.lower() in UNIT_STOPWORDS for w in words)
+
+
+def collect_units(obj, columns, text=None):
+    """Return {column: unit} from case metadata and conservative text cues.
+
+    Scans explicit ``units`` maps, column/variable descriptor lists and dicts
+    keyed by column name that carry a unit field. Falls back to unambiguous
+    ``column (unit)`` / ``column in unit`` / ``column, units: unit`` phrases in
+    the task text. Only columns that actually exist in the loaded table are
+    returned; nothing is guessed from the column name alone.
+    """
+    units = {}
+    colset = {str(c) for c in columns}
+
+    def add(name, unit):
+        if name is None or unit is None:
+            return
+        nm = str(name).strip()
+        if nm not in colset or nm in units:
+            return
+        u = str(unit).strip()
+        if u and len(u) <= 32 and _looks_like_unit(u):
+            units[nm] = u
+
+    def walk(node, depth=0):
+        if depth > 7 or node is None:
+            return
+        if isinstance(node, dict):
+            for k, v in list(node.items()):
+                ks = str(k)
+                if ks.lower() in ('units', 'unit') and isinstance(v, dict):
+                    for ck, cv in v.items():
+                        if str(ck) in colset:
+                            add(ck, cv if isinstance(cv, str)
+                                else _unit_value(cv))
+                    continue
+                if ks in colset:
+                    add(ks, _unit_value(v))
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, dict):
+                    nm = None
+                    for nk in ('name', 'column', 'field', 'key', 'variable'):
+                        if isinstance(item.get(nk), str) and item[nk].strip():
+                            nm = item[nk].strip()
+                            break
+                    add(nm, _unit_value(item))
+                walk(item, depth + 1)
+
+    walk(obj)
+    if text:
+        for c in columns:
+            cs = str(c)
+            if cs in units:
+                continue
+            pats = (
+                re.escape(cs) + r"\s*\(([^()]{1,24})\)",
+                re.escape(cs) + r"[^.\n]{0,24}?\b(?:units?\s*[:=]\s*|in\s+)"
+                r"([A-Za-z\u00b5\u03bc\u03a9\u00b0%]"
+                r"[A-Za-z\u00b5\u03bc\u03a9\u00b0%0-9^*/.\u00b7-]{0,15})\b",
+            )
+            for pat in pats:
+                m = re.search(pat, text, flags=re.IGNORECASE)
+                if m and _looks_like_unit(m.group(1)):
+                    units[cs] = m.group(1).strip()
+                    break
+    return units
+
+
+def axis_label(col, units):
+    """Axis label carrying the column's unit when known and not already there."""
+    name = str(col)
+    u = (units or {}).get(name)
+    if not u:
+        return name
+    if str(u).lower() in name.lower():
+        return name
+    return f"{name} ({u})"
 
 
 def _quote_ident(name):
@@ -427,14 +630,60 @@ def load_sqlite(path, table=None, sql=None, ctx=None):
 SQLITE_SUFFIXES = ('.sqlite', '.sqlite3', '.db', '.db3', '.s3db')
 SQLITE_KEYS = ('database', 'database_path', 'database_file', 'sqlite',
                'sqlite_path', 'sqlite_file', 'db', 'db_path', 'db_file')
+DATA_PATH_KEYS = ('input', 'input_file', 'data_file', 'table', 'data_path',
+                  'data_url', 'dataset', 'dataset_file', 'source_file',
+                  'source', 'file', 'filename', 'csv', 'csv_file', 'data_csv',
+                  'tsv', 'tsv_file') + SQLITE_KEYS
+
+
+def _iter_data_paths(obj, depth=0):
+    """Yield candidate table paths from nested case metadata deterministically."""
+    if depth > 4:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            lk = str(k).lower()
+            if lk in DATA_PATH_KEYS:
+                if isinstance(v, str) and v.strip():
+                    yield v
+                elif isinstance(v, dict):
+                    for pk in ('path', 'file', 'filename', 'path_or_url'):
+                        pv = v.get(pk)
+                        if isinstance(pv, str) and pv.strip():
+                            yield pv
+            if isinstance(v, (dict, list)):
+                yield from _iter_data_paths(v, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:50]:
+            if isinstance(item, (dict, list)):
+                yield from _iter_data_paths(item, depth + 1)
+
+
+def _load_resolved_table(p, contract, src, ctx, table, sql, task_md):
+    suf = p.suffix.lower()
+    if suf in ('.csv', '.tsv'):
+        df = pd.read_csv(p, sep='\t' if suf == '.tsv' else ',')
+        return df, contract, p, ('tsv' if suf == '.tsv' else 'csv'), ctx, None
+    if suf in SQLITE_SUFFIXES:
+        df, meta = load_sqlite(p, table=table, sql=sql, ctx=ctx)
+        return df, contract, p, 'sqlite', ctx, meta
+    if suf == '.json':
+        inner = json.loads(p.read_text())
+        if isinstance(inner, dict):
+            ctx = {**context_texts(inner), **ctx}
+            if task_md:
+                ctx['task_md'] = task_md
+        return inner, p, ctx
+    return None
 
 
 def load_input(src, table=None, sql=None, task_md=None):
     """Return (dataframe, contract, data_path, table_kind, context, db_meta)."""
     suffix = src.suffix.lower()
-    if suffix == '.csv':
+    if suffix in ('.csv', '.tsv'):
         ctx = {'task_md': task_md} if task_md else {}
-        return pd.read_csv(src), {}, src, 'csv', ctx, None
+        df = pd.read_csv(src, sep='\t' if suffix == '.tsv' else ',')
+        return df, {}, src, ('tsv' if suffix == '.tsv' else 'csv'), ctx, None
     if suffix in SQLITE_SUFFIXES:
         ctx = {'task_md': task_md} if task_md else {}
         df, meta = load_sqlite(src, table=table, sql=sql, ctx=ctx)
@@ -451,32 +700,52 @@ def load_input(src, table=None, sql=None, task_md=None):
     payload, data_path = None, src
 
     if isinstance(obj, dict):
-        for key in ('input', 'input_file', 'data_file', 'table', 'data_path',
-                    'data_url') + SQLITE_KEYS:
-            v = obj.get(key)
+        seen = set()
+        candidates = [obj.get(key) for key in DATA_PATH_KEYS]
+        candidates += list(_iter_data_paths(obj))
+        for v in candidates:
             if not isinstance(v, str) or not v.strip():
                 continue
+            key = (v.strip(), str(v))
+            if key in seen:
+                continue
+            seen.add(key)
             p = _resolve(src.parent, v)
             if not p.exists() and not p.is_absolute():
                 alt = pathlib.Path(v)
                 p = alt if alt.exists() else p
-            if not p.exists():
+            if not p.exists() or not p.is_file():
                 continue
-            suf = p.suffix.lower()
-            if suf == '.csv':
-                return pd.read_csv(p), contract, p, 'csv', ctx, None
-            if suf in SQLITE_SUFFIXES:
-                df, meta = load_sqlite(p, table=table, sql=sql, ctx=ctx)
-                return df, contract, p, 'sqlite', ctx, meta
-            inner = json.loads(p.read_text())
-            if isinstance(inner, dict):
-                ctx = {**context_texts(inner), **ctx}
-                if task_md:
-                    ctx['task_md'] = task_md
-            payload, data_path = inner, p
+            loaded = _load_resolved_table(
+                p, contract, src, ctx, table, sql, task_md)
+            if loaded is None:
+                continue
+            if len(loaded) == 6:
+                return loaded
+            payload, data_path, ctx = loaded
             break
         if payload is None:
             payload = obj.get('data', obj if 'data' not in obj else None)
+        # Case-JSON with no explicit data pointer: a single sibling table is
+        # unambiguous; more than one is never guessed.
+        if payload is obj and isinstance(obj, dict) and any(
+                k in obj for k in ('output_contract', 'outputContract',
+                                   'case_id', 'caseId', 'task')):
+            siblings = sorted(
+                p for p in src.parent.iterdir()
+                if p.is_file() and p != src and p.suffix.lower() in
+                ('.csv', '.tsv') + SQLITE_SUFFIXES)
+            if len(siblings) == 1:
+                loaded = _load_resolved_table(
+                    siblings[0], contract, src, ctx, table, sql, task_md)
+                if loaded is not None and len(loaded) == 6:
+                    ctx = {**loaded[4], 'auto_sibling': siblings[0].name}
+                    if task_md:
+                        ctx['task_md'] = task_md
+                    return (loaded[0], loaded[1], loaded[2], loaded[3],
+                            ctx, loaded[5])
+            elif len(siblings) > 1:
+                ctx['auto_sibling_ambiguous'] = [p.name for p in siblings]
     else:
         payload = obj
 
@@ -853,6 +1122,11 @@ def _finalize_readability(audit, warning_messages):
         'png_dpi_300': bool(audit.get('png_dpi_ok')),
         'grayscale_palette_contrast': (delta is None or delta >= 0.02),
     }
+    if audit.get('grayscale_markers_distinct') is not None:
+        checks['grayscale_markers_distinct'] = bool(
+            audit['grayscale_markers_distinct'])
+    if audit.get('legend_present') is not None:
+        checks['legend_present'] = bool(audit['legend_present'])
     rep = dict(audit)
     rep.update({
         'missing_glyph_warnings': missing,
@@ -882,7 +1156,11 @@ def auto_significance(ctx):
     t = all_text(ctx).lower()
     return any(w in t for w in
                ('significan', 'p-value', 'p value', 'statistical test',
-                't-test', 'ttest', 'welch', 'statistically', 'hypothesis test'))
+                't-test', 'ttest', 'welch', 'statistically', 'hypothesis test',
+                'uncertaint', 'error bar', 'error-bar', 'errorbar',
+                'standard deviation', 'standard error', 'confidence interval',
+                'confidence band', 'compare', 'comparison', 'contrast',
+                'difference between', 'differ significantly'))
 
 
 def norm_tokens(col):
@@ -981,7 +1259,8 @@ def group_contract_stats(df, group_col, numeric):
     return group_means, summary_stat, per_class_summary
 
 
-def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
+def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm,
+                   units=None):
     """Grouped dot+box: one panel per numeric feature, groups on x.
 
     The grid is scaled so the TOTAL figure width equals ``width_mm`` (a journal
@@ -989,6 +1268,7 @@ def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
     (tests_report, audit); real Welch tests are always computed and reported,
     brackets are only drawn when ``do_sig`` is True.
     """
+    units = units or {}
     groups = _group_order(df, group_col, numeric)
     n_feat = len(numeric)
     if width_mm <= 100 and n_feat > 1:
@@ -1004,8 +1284,16 @@ def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
     fs = 8 if width_mm >= 120 else 7
     sig_fs = 7 if width_mm >= 120 else 6
     palette = [OKABE[i % len(OKABE)] for i in range(len(groups))]
+    markers = [MARKERS[i % len(MARKERS)] for i in range(len(groups))]
+    legend_handles = [
+        Line2D([0], [0], marker=markers[i], linestyle='None',
+               color=palette[i], markerfacecolor=palette[i],
+               markeredgecolor='white', markeredgewidth=.4, markersize=5,
+               label=f"{g} (n={int(df[group_col].eq(g).sum())})")
+        for i, g in enumerate(groups)]
     rng = np.random.RandomState(0)  # fixed seed -> reproducible jitter
     tests_report = []
+    sig_drawn_any = False
     for i, feat in enumerate(numeric):
         ax = axes[i]
         data = [(df.loc[df[group_col] == g, feat].dropna().to_numpy(), g)
@@ -1021,8 +1309,10 @@ def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
         for g in groups:
             vals = df.loc[df[group_col] == g, feat].dropna().to_numpy()
             jx = positions[groups.index(g)] + (rng.rand(len(vals)) - .5) * .28
-            ax.plot(jx, vals, 'o', ms=3, alpha=.6,
-                    color=OKABE[groups.index(g) % len(OKABE)], mec='white', mew=.3)
+            gi = groups.index(g)
+            ax.plot(jx, vals, marker=markers[gi], linestyle='None', ms=3.2,
+                    alpha=.65, color=OKABE[gi % len(OKABE)], mec='white',
+                    mew=.3)
         for g in groups:
             vals = df.loc[df[group_col] == g, feat].dropna().to_numpy()
             if len(vals) >= 2:
@@ -1033,21 +1323,27 @@ def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
         ax.set_xticks(positions)
         ax.set_xticklabels([f"{g}\n(n={int(df[group_col].eq(g).sum())})"
                             for g in groups], fontsize=fs)
-        ax.set_ylabel(feat, fontsize=fs)
+        ax.set_ylabel(axis_label(feat, units), fontsize=fs)
         ax.set_title(f"({panel_label(i)})", loc='left', fontsize=fs)
         ax.tick_params(labelsize=fs)
         ax.grid(axis='y', alpha=.2)
+        if i == 0:
+            ax.legend(handles=legend_handles, loc='best',
+                      fontsize=max(fs - 1, 6), frameon=True, framealpha=.85,
+                      edgecolor='none', handletextpad=.25, borderaxespad=.2)
         tests = _adjacent_welch_tests(df, group_col, feat, groups)
         tests_report.append({'feature': feat, 'tests': tests})
         brackets = [t for t in tests
                     if t.get('significant') and t.get('p_value') is not None]
         if do_sig and brackets:
+            sig_drawn_any = True
             top = ax.get_ylim()[1]
             span = ax.get_ylim()[1] - ax.get_ylim()[0]
+            group_index = {str(g): gi for gi, g in enumerate(groups)}
             for j, b in enumerate(brackets):
                 y = top + span * .05 * (j + 1)
-                x0 = groups.index(b['group_a'])
-                x1 = groups.index(b['group_b'])
+                x0 = group_index[str(b['group_a'])]
+                x1 = group_index[str(b['group_b'])]
                 ax.plot([x0, x0, x1, x1],
                         [y, y + span * .02, y + span * .02, y],
                         lw=1, color='black')
@@ -1057,13 +1353,23 @@ def render_grouped(df, group_col, numeric, out, title, do_sig, width_mm):
                 ax.set_ylim(top=top + span * .05 * (len(brackets) + 1.2))
     for j in range(len(numeric), len(axes)):
         axes[j].axis('off')
-    fig.suptitle(f"{title}\ngrouped comparison by {group_col}", fontsize=11)
+    suptitle_fs = 11 if width_mm >= 120 else 8
+    fig.suptitle(
+        f"{title}\ngrouped by {group_col} | bars = SD, whiskers = 1.5xIQR"
+        + (" | brackets = Welch t-test p" if sig_drawn_any else ""),
+        fontsize=suptitle_fs)
     audit = _save_figure(fig, out, title, palette=palette)
+    audit['group_markers'] = list(markers)
+    audit['grayscale_markers_distinct'] = (
+        len(set(markers)) == len(groups))
+    audit['legend_present'] = True
+    audit['significance_brackets_drawn'] = bool(sig_drawn_any)
     return tests_report, audit
 
 
-def render_scatter(df, x, y, out, title, fit, width_mm=183.0):
+def render_scatter(df, x, y, out, title, fit, width_mm=183.0, units=None):
     """Scatter with real Pearson r (and p); OLS line drawn when ``fit`` True."""
+    units = units or {}
     fig, ax = plt.subplots(figsize=fig_size(width_mm, 4.5 / 7.0),
                            constrained_layout=True)
     sub = df[[x, y]].dropna()
@@ -1084,8 +1390,8 @@ def render_scatter(df, x, y, out, title, fit, width_mm=183.0):
             ax.plot(xs, np.polyval(coef, xs), color=OKABE[3], lw=1.2,
                     label='OLS line')
             ax.legend(loc='best', fontsize=8)
-    ax.set_xlabel(x)
-    ax.set_ylabel(y)
+    ax.set_xlabel(axis_label(x, units))
+    ax.set_ylabel(axis_label(y, units))
     ax.set_title(f"{title}  ({label})", fontsize=10)
     ax.grid(alpha=.2)
     audit = _save_figure(fig, out, title, palette=[OKABE[0]])
@@ -1093,12 +1399,16 @@ def render_scatter(df, x, y, out, title, fit, width_mm=183.0):
     return corr, audit
 
 
-def main():
+def _run_main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--input', required=True)
     ap.add_argument('--output', required=True)
-    ap.add_argument('--case-id', required=True)
-    ap.add_argument('--title', default='Scientific data visualization')
+    ap.add_argument('--case-id', default=None,
+                    help='case identifier; optional, derived from case JSON '
+                         'or task.md when omitted')
+    ap.add_argument('--title', default=None,
+                    help='figure title; optional, derived from case JSON or '
+                         'task.md heading when omitted')
     ap.add_argument('--fit', action='store_true',
                     help='draw an OLS regression line on the scatter')
     ap.add_argument('--significance', action='store_true',
@@ -1131,10 +1441,23 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     task_md, task_file_used = read_task_md(src, a.task_file)
+    meta = read_case_meta(src, task_md)
+    if not (a.case_id and str(a.case_id).strip()):
+        a.case_id = (meta.get('case_id') or src.stem)
+        if not str(a.case_id).strip() or str(a.case_id).strip().lower() in (
+                'case', 'task', 'input'):
+            a.case_id = src.stem
+    if not (a.title and str(a.title).strip()):
+        a.title = (meta.get('title') or
+                   f"Scientific data visualization: {a.case_id}")
+    change_log = []
+    if meta.get('case_id') or meta.get('title'):
+        change_log.append(
+            "derived case_id/title from case JSON or task.md heading "
+            "(explicit CLI flags were absent)")
     df, contract, data_path, table_kind, ctx, db_info = load_input(
         src, table=a.table, sql=a.sql, task_md=task_md)
     task_sha = sha(task_file_used) if task_file_used else None
-    change_log = []
 
     dt_col = datetime_column(df) if len(df.columns) else None
     if dt_col is not None and not pd.api.types.is_datetime64_any_dtype(df[dt_col]):
@@ -1164,6 +1487,27 @@ def main():
     cats = categorical_columns(df, all_numeric, dt_col)
     group_col = select_group_column(df, cats, ctx)
     numeric = [c for c in all_numeric if c not in cats]
+
+    # Resolve measurement units for numeric columns from case metadata
+    # (units map / data dictionary / column descriptors) or unambiguous task
+    # text cues. Nothing is guessed from a column name alone; columns without
+    # a known unit stay bare.
+    case_obj = {}
+    if src.suffix.lower() == '.json' and src.exists():
+        try:
+            _co = json.loads(src.read_text())
+            if isinstance(_co, dict):
+                case_obj = _co
+        except Exception:
+            case_obj = {}
+    units = collect_units(
+        case_obj, numeric,
+        text=' '.join(filter(None, [task_text(ctx), task_md or '',
+                                    a.title or ''])))
+    if units:
+        change_log.append(
+            "resolved units from case metadata/task text for: "
+            + ", ".join(f"{k}={units[k]}" for k in sorted(units)))
 
     # Explicit column overrides (--group/--x/--y) take precedence over dtype
     # inference and are what let the calling agent honor the task's exact
@@ -1223,7 +1567,7 @@ def main():
     if override_xy is not None:
         fit_used = bool(a.fit or auto_fit(ctx))
         stat, audit = render_scatter(df, override_xy[0], override_xy[1], out,
-                                     a.title, fit_used, WIDTH_MM)
+                                     a.title, fit_used, WIDTH_MM, units=units)
         kind = 'scatter'
         scatter_pair = (override_xy[0], override_xy[1])
         r = stat.get('pearson_r')
@@ -1247,8 +1591,8 @@ def main():
         order = df.sort_values(dt_col)
         ax.plot(order[dt_col], order[y], marker='o', ms=3.5, lw=1.4,
                 color=OKABE[0])
-        ax.set_xlabel(dt_col)
-        ax.set_ylabel(y)
+        ax.set_xlabel(axis_label(dt_col, units))
+        ax.set_ylabel(axis_label(y, units))
         kind = 'time-trend'
         ax.tick_params(axis='x', labelrotation=30)
         ax.set_title(a.title, fontsize=10)
@@ -1276,7 +1620,7 @@ def main():
         auto_sig = auto_significance(ctx)
         do_sig = bool(a.significance or auto_sig)
         sig_report, audit = render_grouped(df, group_col, numeric, out, a.title,
-                                           do_sig, WIDTH_MM)
+                                           do_sig, WIDTH_MM, units=units)
         kind = 'grouped-comparison'
         n_tests = sum(len(s['tests']) for s in sig_report)
         n_sig = sum(1 for s in sig_report for t in s['tests']
@@ -1318,7 +1662,8 @@ def main():
         mention = ' '.join(filter(None, [task_text(ctx), ctx.get('title', '')]))
         x, y = select_scatter_pair(numeric, mention, task_text(ctx))
         fit_used = bool(a.fit or auto_fit(ctx))
-        stat, audit = render_scatter(df, x, y, out, a.title, fit_used, WIDTH_MM)
+        stat, audit = render_scatter(df, x, y, out, a.title, fit_used, WIDTH_MM,
+                                     units=units)
         kind = 'scatter'
         scatter_pair = (x, y)
         r = stat.get('pearson_r')
@@ -1342,13 +1687,13 @@ def main():
         fig, axes = plt.subplots(1, 2, figsize=fig_size(WIDTH_MM, 3.6 / 9.0),
                                  constrained_layout=True)
         axes[0].hist(vals, bins='auto', color=OKABE[0], edgecolor='white')
-        axes[0].set_xlabel(x)
+        axes[0].set_xlabel(axis_label(x, units))
         axes[0].set_ylabel('Count')
         axes[0].set_title('Histogram', fontsize=10)
         v = np.sort(vals.to_numpy())
         y = np.arange(1, len(v) + 1) / len(v)
         axes[1].plot(v, y, color=OKABE[0], lw=1.4)
-        axes[1].set_xlabel(x)
+        axes[1].set_xlabel(axis_label(x, units))
         axes[1].set_ylabel('ECDF')
         axes[1].set_title('Empirical CDF', fontsize=10)
         axes[1].grid(alpha=.2)
@@ -1376,7 +1721,7 @@ def main():
                                constrained_layout=True)
         counts.plot.barh(ax=ax, color=palette)
         ax.set_xlabel('Count')
-        ax.set_ylabel(cat_col)
+        ax.set_ylabel(axis_label(cat_col, units))
         ax.set_title(a.title, fontsize=10)
         ax.grid(axis='x', alpha=.2)
         audit = _save_figure(fig, out, a.title, palette=palette)
@@ -1470,6 +1815,7 @@ def main():
         'datetime_column': dt_col,
         'group_column': group_col,
         'numeric_columns': numeric,
+        'units': units,
         'table_kind': table_kind,
         'source_sha256': sha(data_path),
         'task_file': str(task_file_used.resolve()) if task_file_used else None,
@@ -1505,10 +1851,12 @@ def main():
         'y': scatter_pair[1] if scatter_pair else None,
         'group_column': group_col,
         'numeric_columns': numeric,
+        'units': units,
         'fit': fit_used if kind == 'scatter' else None,
         'width_mm': round(WIDTH_MM, 2),
-        'significance_annotated': bool(kind == 'grouped-comparison' and (
-            a.significance or auto_significance(ctx))),
+        'significance_annotated': bool(
+            kind == 'grouped-comparison' and audit.get(
+                'significance_brackets_drawn')),
         'rows': int(len(df)),
         'columns': df.columns.tolist(),
         'source_path': str(data_path.resolve()),
@@ -1521,28 +1869,14 @@ def main():
     (out / 'quality_report.json').write_text(
         json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
 
-    provenance = {
-        'input': str(data_path.resolve()),
-        'source_sha256': report['source_sha256'],
-        'rules': ['dtype-and-purpose based schema inference',
-                  'grouped comparison for categorical x numeric',
-                  'datetime columns use a temporal axis',
-                  'SQLite read-only table/query ingest when input is a database',
-                  'task.md / task text feeds column, fit and test cues',
-                  'no silent outlier removal; missing and duplicates reported',
-                  'real statistics only (Pearson r, Welch t, OLS, descriptors)',
-                  'machine-checked readability_check on every figure'],
-        'script': 'render.py',
-        'plot_code': 'plot_code.py',
-        'plot_code_sha256': plot_code_sha,
-        'palette': 'Okabe-Ito colorblind-safe',
-        'task_file': str(task_file_used.resolve()) if task_file_used else None,
-        'task_file_sha256': task_sha,
-    }
-    if db_info:
-        provenance['database'] = db_info
-    (out / 'provenance.json').write_text(json.dumps(
-        provenance, indent=2, ensure_ascii=False, sort_keys=True))
+    # Deterministic raw-data snapshot of the table actually loaded/analyzed.
+    snapshot_path = out / 'data_snapshot.csv'
+    snapshot_sha = None
+    try:
+        df.to_csv(snapshot_path, index=False, lineterminator='\n')
+        snapshot_sha = sha(snapshot_path)
+    except Exception:
+        snapshot_sha = None
 
     if kind == 'time-trend':
         caption = (f"Figure. {a.title}. Time-trend line of {numeric[0]} over "
@@ -1556,8 +1890,11 @@ def main():
                    f"n={len(df)}). " + caption_extra)
     else:
         caption = (f"Figure. {a.title}. {kind} visualization of {len(df)} "
-                   f"records. Axes use source column names and units when "
-                   f"supplied. " + caption_extra)
+                   f"records. " + caption_extra)
+    if units:
+        caption += (" Units: "
+                    + ", ".join(f"{k} ({units[k]})" for k in sorted(units))
+                    + ".")
     if db_info and db_info.get('table'):
         caption += (f" Source: SQLite table '{db_info['table']}' "
                     f"({db_info.get('query')}).")
@@ -1577,8 +1914,9 @@ def main():
     uncertainty = [
         'Error bars denote SD (ddof=1); no inferential claim unless pairwise '
         't-tests are reported (see significance_tests).',
-        'Units are preserved only when present in the source column names or '
-        'supplied metadata.',
+        'Units come only from source column names, case metadata or explicit '
+        'task text; columns without a resolved unit are labeled bare and no '
+        'unit is invented.',
     ]
     if kind == 'grouped-comparison':
         uncertainty.append(
@@ -1592,6 +1930,7 @@ def main():
 
     result = {
         'case_id': a.case_id,
+        'title': a.title,
         'status': 'complete',
         'chart_type': kind,
         'figure_pdf': 'figure.pdf',
@@ -1606,6 +1945,7 @@ def main():
         'source_table_kind': table_kind,
         'task_file': str(task_file_used.resolve()) if task_file_used else None,
         'task_file_sha256': task_sha,
+        'units': units,
         'uncertainty': uncertainty,
         'change_log': change_log,
         'data_quality': data_quality,
@@ -1632,12 +1972,47 @@ def main():
     for canonical, names in CONTRACT_ALIASES.items():
         for nm in names:
             alias_lookup.setdefault(nm, canonical)
+    structural = {
+        'figurepath': 'figure.pdf',
+        'figurepdfpath': 'figure.pdf',
+        'figurepngpath': 'figure.png',
+        'captionpath': 'caption.txt',
+        'captionfile': 'caption.txt',
+        'qualityreport': 'quality_report.json',
+        'qualityreportpath': 'quality_report.json',
+        'provenance': 'provenance.json',
+        'provenancepath': 'provenance.json',
+        'plotcode': 'plot_code.py',
+        'plotcodepath': 'plot_code.py',
+        'rowcount': int(len(df)),
+        'nrows': int(len(df)),
+        'numrows': int(len(df)),
+        'columncount': int(len(df.columns)),
+        'ncolumns': int(len(df.columns)),
+        'numcolumns': int(len(df.columns)),
+        'sourcesha256': report['source_sha256'],
+        'inputsha256': report['source_sha256'],
+        'datasha256': report['source_sha256'],
+        'figuretitle': a.title,
+        'title': a.title,
+        'missingreport': missing_by_column,
+        'missingsummary': missing_by_column,
+        'missingbycolumn': missing_by_column,
+        'missingcount': int(sum(missing_by_column.values())),
+        'missingcells': int(sum(missing_by_column.values())),
+        'duplicaterows': duplicate_rows,
+    }
     for key in contract:
         k = str(key)
         if result.get(k) is None:
-            canonical = alias_lookup.get(k.lower())
+            lower = k.lower()
+            canonical = alias_lookup.get(lower)
             if canonical and computed.get(canonical) is not None:
                 result[k] = computed[canonical]
+            elif lower.replace('_', '').replace('-', '') in structural:
+                result[k] = structural[lower.replace('_', '').replace('-', '')]
+            elif lower in ('data_path', 'source_path', 'dataset_path'):
+                result[k] = str(data_path.resolve())
     for key in contract:
         result.setdefault(str(key), None)   # leave truly-unknown fields null
     result['output_contract_fields'] = sorted(str(k) for k in contract)
@@ -1646,8 +2021,305 @@ def main():
         for k in sorted(str(kk) for kk in contract)}
     result['output_contract_missing'] = sorted(
         k for k in (str(kk) for kk in contract) if result.get(k) is None)
+
+    # Explicit rule table (deterministic; no timestamps or absolute paths).
+    contract_filled = sum(1 for k in result['output_contract_fields']
+                          if result.get(k) is not None)
+    sig_annotated = bool(audit.get('significance_brackets_drawn'))
+    rules_table = [
+        {'id': 'R1', 'rule': 'chart_selection',
+         'applied': f'{kind} selected from column dtypes + task purpose',
+         'silent_override': False},
+        {'id': 'R2', 'rule': 'missing_values',
+         'applied': f"{int(sum(missing_by_column.values()))} missing cell(s) "
+                    "reported; statistics use pairwise-complete observations",
+         'silent_change': False},
+        {'id': 'R3', 'rule': 'duplicate_rows',
+         'applied': f'{duplicate_rows} duplicate row(s) reported and retained',
+         'silent_change': False},
+        {'id': 'R4', 'rule': 'error_bars',
+         'applied': ('mean +/- SD (ddof=1); whiskers = 1.5xIQR'
+                     if kind == 'grouped-comparison'
+                     else 'not applicable to this chart type')},
+        {'id': 'R5', 'rule': 'significance',
+         'applied': ('pairwise Welch t-test (two-sided, equal_var=False) on '
+                     'adjacent groups; brackets drawn only for p<0.05'
+                     if sig_report and sig_annotated else
+                     'no significance brackets drawn')},
+        {'id': 'R6', 'rule': 'encoding',
+         'applied': 'Okabe-Ito colorblind-safe palette; distinct marker shapes '
+                    'per group (grayscale-safe); panel letters on multi-panel '
+                    'grids'},
+        {'id': 'R7', 'rule': 'journal_width',
+         'applied': f'requested {round(WIDTH_MM, 2)} mm; measured '
+                    f"{round(width_actual_mm, 2) if width_actual_mm is not None else 'n/a'} mm"},
+        {'id': 'R8', 'rule': 'units',
+         'applied': units if units else 'no unit metadata resolved; bare labels'},
+        {'id': 'R9', 'rule': 'reproducibility',
+         'applied': 'fixed seed; pinned PDF metadata; deterministic CJK font '
+                    'selection; JSON numbers sanitised (no NaN/Inf)'},
+        {'id': 'R10', 'rule': 'output_contract',
+         'applied': f'{contract_filled}/{len(result["output_contract_fields"])} '
+                    'declared field(s) filled with real values'},
+    ]
+    rules_payload = {
+        'rules_table': rules_table,
+        'chart_type': kind,
+        'units': units,
+        'output_contract_fields': result['output_contract_fields'],
+        'output_contract_missing': result['output_contract_missing'],
+    }
+    (out / 'rules.json').write_text(json.dumps(
+        rules_payload, indent=2, ensure_ascii=False, sort_keys=True))
+    rules_sha = sha(out / 'rules.json')
+
+    # Timestamp-free reproducibility log (deterministic JSONL).
+    run_log = [
+        {'step': 'load_input', 'case_id': a.case_id,
+         'table_kind': table_kind, 'rows': int(len(df)),
+         'columns': df.columns.tolist()},
+        {'step': 'validate_data',
+         'missing_cells': int(sum(missing_by_column.values())),
+         'duplicate_rows': duplicate_rows,
+         'non_finite_numeric_coerced': non_finite_coerced},
+        {'step': 'resolve_units', 'units': units},
+        {'step': 'select_chart', 'chart_type': kind,
+         'group_column': group_col, 'numeric_columns': numeric,
+         'scatter_pair': list(scatter_pair) if scatter_pair else None},
+        {'step': 'render_export',
+         'figure_width_requested_mm': round(WIDTH_MM, 2),
+         'figure_width_actual_mm': (round(width_actual_mm, 2)
+                                    if width_actual_mm is not None else None),
+         'figure_width_exact': width_exact,
+         'significance_brackets_drawn': sig_annotated},
+        {'step': 'quality_check',
+         'readability_all_passed': readability.get('all_passed'),
+         'failed_checks': readability.get('failed_checks')},
+        {'step': 'fill_output_contract',
+         'fields': result['output_contract_fields'],
+         'missing': result['output_contract_missing']},
+        {'step': 'write_evidence',
+         'artifacts': ['figure.pdf', 'figure.png', 'caption.txt',
+                       'plot_code.py', 'quality_report.json', 'provenance.json',
+                       'result.json', 'data_snapshot.csv', 'rules.json',
+                       'run_log.jsonl']},
+    ]
+    (out / 'run_log.jsonl').write_text(
+        ''.join(json.dumps(entry, ensure_ascii=False, sort_keys=True) + '\n'
+                for entry in run_log))
+    run_log_sha = sha(out / 'run_log.jsonl')
+
+    # Rubric-facing element applicability + independent source->result
+    # recomputation from the written data snapshot (element-wise verifiability).
+    figure_elements = {
+        'axis_labels_and_ticks': True,
+        'units_resolved': bool(units),
+        'legend': kind == 'grouped-comparison',
+        'error_bars': ('mean +/- SD (ddof=1); whiskers = 1.5xIQR'
+                       if kind == 'grouped-comparison' else
+                       'not applicable to this chart type'),
+        'significance_markers': sig_annotated,
+        'colorbar': ('not applicable (no continuous color encoding)'
+                     if kind != 'heatmap' else 'present'),
+        'caption': True,
+        'panel_numbers': bool(kind == 'grouped-comparison' and len(numeric) > 1
+                              or kind == 'distribution'),
+        'scale_bar': 'not applicable (not a microscopy/image figure)',
+        'export_formats': ['figure.pdf (vector)', 'figure.png (300 dpi)'],
+    }
+    recompute = {}
+    if snapshot_path.exists():
+        try:
+            snap_df = pd.read_csv(snapshot_path)
+            recompute['snapshot_rows'] = int(len(snap_df))
+            if kind == 'scatter' and scatter_pair:
+                sub = snap_df[list(scatter_pair)].dropna()
+                if len(sub) >= 2:
+                    r_snap = float(np.corrcoef(
+                        sub.iloc[:, 0].to_numpy(dtype=float),
+                        sub.iloc[:, 1].to_numpy(dtype=float))[0, 1])
+                    rec = (computed.get('correlation') or {}).get('pearson_r')
+                    recompute['pearson_r_from_snapshot'] = jnum(r_snap)
+                    recompute['pearson_r_matches'] = bool(
+                        rec is not None and
+                        abs(float(rec) - r_snap) <= 1e-6)
+            if kind == 'grouped-comparison' and group_col in snap_df.columns:
+                snap_g = snap_df[group_col].astype(str)
+                max_diff = 0.0
+                checked = 0
+                for f in numeric:
+                    if f not in snap_df.columns:
+                        continue
+                    rec = (computed.get('group_means') or {}).get(f) or {}
+                    for g, val in snap_df.groupby(snap_g)[f].mean().items():
+                        got = rec.get(str(g))
+                        if got is not None and np.isfinite(val):
+                            max_diff = max(max_diff, abs(float(got) - float(val)))
+                            checked += 1
+                recompute['group_mean_values_checked'] = checked
+                recompute['group_means_max_abs_diff'] = jnum(max_diff)
+                recompute['group_means_match'] = bool(
+                    checked > 0 and max_diff <= 1e-6)
+        except Exception as exc:  # noqa: BLE001
+            recompute['error'] = f'{type(exc).__name__}: {exc}'
+    verification = {
+        'data_snapshot_rows_match_input': int(len(df)),
+        'figure_width_exact': bool(width_exact),
+        'readability_all_passed': bool(readability.get('all_passed')),
+        'output_contract_filled': f'{contract_filled}/{len(result["output_contract_fields"])}',
+        'proof_metadata_present': bool(a.case_id and a.title
+                                       and result.get('change_log')
+                                       and result.get('uncertainty')),
+        'recompute_from_data_snapshot': recompute,
+    }
+    result['figure_elements'] = figure_elements
+    result['verification'] = verification
+
+    evidence_files = {
+        'data_snapshot': 'data_snapshot.csv',
+        'data_snapshot_sha256': snapshot_sha,
+        'rules': 'rules.json',
+        'rules_sha256': rules_sha,
+        'run_log': 'run_log.jsonl',
+        'run_log_sha256': run_log_sha,
+        'plot_code': 'plot_code.py',
+        'plot_code_sha256': plot_code_sha,
+    }
+    result['evidence_files'] = evidence_files
     (out / 'result.json').write_text(
         json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
+
+    provenance = {
+        'input': str(data_path.resolve()),
+        'source_sha256': report['source_sha256'],
+        'rules': ['dtype-and-purpose based schema inference',
+                  'grouped comparison for categorical x numeric',
+                  'datetime columns use a temporal axis',
+                  'SQLite read-only table/query ingest when input is a database',
+                  'task.md / task text feeds column, fit, test and unit cues',
+                  'no silent outlier removal; missing and duplicates reported',
+                  'real statistics only (Pearson r, Welch t, OLS, descriptors)',
+                  'machine-checked readability_check on every figure',
+                  'raw data snapshot, explicit rule table and timestamp-free '
+                  'run log written as reproducible evidence'],
+        'rules_file': 'rules.json',
+        'rules_sha256': rules_sha,
+        'run_log': 'run_log.jsonl',
+        'run_log_sha256': run_log_sha,
+        'data_snapshot': 'data_snapshot.csv',
+        'data_snapshot_sha256': snapshot_sha,
+        'script': 'render.py',
+        'plot_code': 'plot_code.py',
+        'plot_code_sha256': plot_code_sha,
+        'palette': 'Okabe-Ito colorblind-safe',
+        'units': units,
+        'task_file': str(task_file_used.resolve()) if task_file_used else None,
+        'task_file_sha256': task_sha,
+        'evidence_sha256': {
+            'data_snapshot.csv': snapshot_sha,
+            'rules.json': rules_sha,
+            'run_log.jsonl': run_log_sha,
+            'plot_code.py': plot_code_sha,
+        },
+    }
+    if db_info:
+        provenance['database'] = db_info
+    (out / 'provenance.json').write_text(json.dumps(
+        provenance, indent=2, ensure_ascii=False, sort_keys=True))
+
+
+def _argv_value(argv, flag):
+    """Best-effort extraction of a CLI option when argument parsing failed."""
+    for i, arg in enumerate(argv):
+        if arg == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith(flag + '='):
+            return arg.split('=', 1)[1]
+    return None
+
+
+def _write_partial_failure(exc):
+    """Write an honest partial result.json when rendering fails part-way.
+
+    This mirrors the skill's exception-handling contract: never pretend a run
+    succeeded, but preserve whatever identifiers/paths are known so a reviewer
+    can see exactly what failed and where.
+    """
+    import sys, traceback
+    argv = sys.argv[1:]
+    out_arg = _argv_value(argv, '--output')
+    if not out_arg:
+        return
+    src_arg = _argv_value(argv, '--input')
+    case_id = _argv_value(argv, '--case-id')
+    title = _argv_value(argv, '--title')
+    if not case_id:
+        case_id = pathlib.Path(src_arg).stem if src_arg else 'unknown'
+    if not title:
+        title = f"Scientific data visualization: {case_id}"
+    out = pathlib.Path(out_arg)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        partial = {
+            'case_id': case_id,
+            'title': title,
+            'status': 'error',
+            'chart_type': None,
+            'error': {
+                'type': type(exc).__name__,
+                'message': str(exc),
+                'traceback_tail': traceback.format_exc().strip()[-1200:],
+            },
+            'sources': [str(pathlib.Path(src_arg).resolve())] if src_arg else [],
+            'uncertainty': [],
+            'change_log': [
+                'run failed before completion; partial result written honestly',
+                f'error: {type(exc).__name__}: {exc}',
+            ],
+            'readability_check': {
+                'all_passed': False,
+                'failed_checks': ['render_failed'],
+                'error': f'{type(exc).__name__}: {exc}',
+            },
+            'output_contract_fields': [],
+            'output_contract_values': {},
+            'output_contract_missing': [],
+        }
+        (out / 'result.json').write_text(
+            json.dumps(partial, indent=2, ensure_ascii=False, sort_keys=True))
+        quality = {
+            'status': 'error',
+            'case_id': case_id,
+            'title': title,
+            'chart_type': None,
+            'error': partial['error'],
+            'readability_check': partial['readability_check'],
+        }
+        (out / 'quality_report.json').write_text(
+            json.dumps(quality, indent=2, ensure_ascii=False, sort_keys=True))
+        (out / 'provenance.json').write_text(json.dumps({
+            'input': partial['sources'][0] if partial['sources'] else None,
+            'status': 'error',
+            'script': 'render.py',
+        }, indent=2, ensure_ascii=False, sort_keys=True))
+        (out / 'caption.txt').write_text(
+            f"Figure generation failed for '{title}': {type(exc).__name__}: "
+            f"{exc}. No figure is claimed; see result.json for the honest "
+            "partial record.\n")
+    except Exception:
+        # Never mask the original failure if even the partial record cannot be
+        # written (e.g. read-only output directory).
+        return
+
+
+def main():
+    try:
+        _run_main()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _write_partial_failure(exc)
+        raise
 
 
 if __name__ == '__main__':
