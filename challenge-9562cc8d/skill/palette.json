@@ -1,0 +1,26 @@
+{
+  "name": "Okabe-Ito colorblind-safe palette",
+  "schema_version": 1,
+  "source": "Okabe & Ito (2008), Color Universal Design (CUD)",
+  "colors": [
+    {"order": 1, "name": "blue", "hex": "#0072B2"},
+    {"order": 2, "name": "orange", "hex": "#E69F00"},
+    {"order": 3, "name": "bluish green", "hex": "#009E73"},
+    {"order": 4, "name": "vermillion", "hex": "#D55E00"},
+    {"order": 5, "name": "reddish purple", "hex": "#CC79A7"},
+    {"order": 6, "name": "sky blue", "hex": "#56B4E9"},
+    {"order": 7, "name": "yellow", "hex": "#F0E442"},
+    {"order": 8, "name": "black", "hex": "#000000"}
+  ],
+  "usage": {
+    "assignment": "Assign colors to ordered groups in the listed order (1..8); cycle only beyond 8 categories and then use distinct markers or direct labels as well.",
+    "grayscale_safety": "scripts/render.py checks relative-luminance contrast (min delta >= 0.02) in readability_check; combine color with marker shape or direct labels when there are more than 4 groups.",
+    "never": [
+      "red/green-only encoding",
+      "truncated baselines",
+      "dual axes",
+      "3D or angle/area encodings to exaggerate differences"
+    ]
+  },
+  "renderer_constant": "OKABE in scripts/render.py (same order as colors above)"
+}

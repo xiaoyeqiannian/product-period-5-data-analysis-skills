@@ -1,0 +1,12 @@
+{
+  "case_id": "demo-u01",
+  "title": "Synthetic demo: biomarker comparison across treatment groups",
+  "task": "Compare biomarker_ng_ml and clearance_ml_min across the treatment groups; report per-group summary statistics.",
+  "data_file": "demo_data.csv",
+  "output_contract": {
+    "figure_pdf": null,
+    "figure_png": null,
+    "group_means": null,
+    "summary_stat": null
+  }
+}

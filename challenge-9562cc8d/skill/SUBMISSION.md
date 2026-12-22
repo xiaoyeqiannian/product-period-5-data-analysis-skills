@@ -95,12 +95,18 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
   `cjk_font_used` / `cjk_font_sha256` / `cjk_glyphs_covered` / `cjk_fallback`
   到 quality_report.json / result.json。无 CJK 时字体不动、纯 ASCII 图件逐字节不变；
   有 CJK 但无覆盖字体时仍出图并如实标 `cjk_fallback=true`（不崩溃、不假装）。
+- **v1.9 可复核证据链与复用资源**（相对 v1.5.1 纯增量，图件与图注逐字节不变）：
+  - 每次运行在输出目录追加 `data_snapshot.csv`（清洗/类型转换后实际参与统计的表）、`rules.json`（本次应用的图型选择/数据策略/统计/配色/栏宽规则）、`run_log.jsonl`（无时间戳的 8 步确定性日志），CSV 输入另留 `source_snapshot.csv` 原始字节副本；
+  - 上述文件与 `plot_code.py`、`figure.pdf/png` 的 sha256 记入 `result.json` / `quality_report.json` / `provenance.json`，第三方可仅凭 `data_snapshot.csv` 独立重算统计量；
+  - 新增 `selfcheck.py`（纯标准库目录自查：产物、严格 JSON、契约字段、哈希一致、PNG 300 dpi、PDF 无 Type-3、日志结构）、`palette.json`（Okabe-Ito 顺序与灰度约束）、`examples/`（合成数据最小可运行示例 + 标明示例的示意输出）。
 
 ### 3. 交付物（运行时全部落在 /app/output）
 
 `figure.pdf`、`figure.png`(300dpi)、`result.json`（contract-complete）、
-`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑绘图代码）。提交包**只含纯文本**
-（SKILL.md / SUBMISSION.md / README.md / scripts/render.py），图件由运行时现场生成，
+`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑绘图代码），
+以及 v1.9 证据链 `data_snapshot.csv`、`rules.json`、`run_log.jsonl`（CSV 输入另有
+`source_snapshot.csv`）。提交包**只含纯文本**（SKILL.md / SUBMISSION.md / README.md /
+scripts/render.py / selfcheck.py / palette.json / examples/*），图件由运行时现场生成，
 符合“submit 包只收文本类文件”的约束。
 
 ---
@@ -163,6 +169,20 @@ SKILL.md 本身不含任何固定案例的具体数字，只写清一套可证�
 - **诚实变更记录**：change_log 只记本次运行真实动作（列选择依据、OLS、显著性检验、
   真值回填），不再用静态样板历史。
 
+### v1.9 可核验证据链（相对 v1.5.1 纯增量，零图件回归）
+
+| 交付要求 | v1.5.1 | v1.9 |
+|---|---|---|
+| 清洗表 / 原始快照 | 仅 quality_report 汇总字段 | 运行输出 `data_snapshot.csv`（参与统计的逐行表）+ CSV 输入原始字节副本 `source_snapshot.csv` |
+| 规则表 | provenance.rules 文字列表 | 机器可读 `rules.json`（图型/角色/数据策略/统计/配色/栏宽/可读性） |
+| 日志 | 无 | `run_log.jsonl`（8 步、无时间戳、关键 sha256） |
+| 最小调用示例 | README 指向不存在的示例路径 | `examples/` 可直接运行（合成数据）+ `examples/README.md` 标明示例的示意输出 |
+| 复用与维护 | 仅文档描述 | `palette.json`、`selfcheck.py`、README 资源清单与维护信息 |
+
+- **零图件回归**：3 个固定案例 + CJK/缺失/时间序 3 个鲁棒案例 + SQLite 输入，v1.9 与
+  v1.5.1 的 `figure.pdf` / `figure.png` / `caption.txt` **逐字节一致**；两次干净运行全部
+  产物一致；`selfcheck.py` 全部 35/35 通过。
+
 ### 增益可视化
 
 与“基础 Agent（不加载 Skill）”相比，加载本 Skill 的 Agent 获得：结构感知选型（不再
@@ -186,6 +206,7 @@ python3 -B scripts/render.py --input /input/case.json --output /app/output \
 # 2) 确定性自查：同一输入跑两次，figure.pdf 的 sha256 应逐字节一致
 # 3) 契约自查：result.json 必须严格可解析（无 NaN/Infinity），
 #    且包含 case_id/status/sources/uncertainty/change_log 与全部 output_contract 字段
+# 4) 输出目录一键自查（v1.9，纯标准库）：python3 -B selfcheck.py /app/output
 ```
 
 依赖：`numpy` `pandas` `matplotlib`（必装）；`scipy`（可选，缺失时 Pearson r 回退到

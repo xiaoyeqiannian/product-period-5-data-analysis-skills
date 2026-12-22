@@ -50,31 +50,31 @@ python3 -B scripts/render.py --input <table-or-case.json|db.sqlite> --output <ou
 - `--table` / `--sql`：SQLite 输入的表名或只读查询（仅允许 SELECT/WITH/PRAGMA/EXPLAIN）。
 - `--task-file`：显式任务文本；省略时自动读取 JSON case 同级的 `task.md`。
 
-## 最小调用示例
+## 最小调用示例（可直接运行）
+
+输入在 `examples/`（**合成演示数据**，非组织方固定案例、非预制答案）：
+`examples/demo_data.csv`（18 行、3 组 × 2 个数值列）与 `examples/demo_case.json`
+（含 `task`、`data_file`、`output_contract`）。
 
 ```bash
-# 示例 1：两个连续变量的关系（Concrete 风格）
-python3 -B scripts/render.py --input cases/concrete_case.json --output /tmp/out \
-  --case-id conc-u01 --title "Concrete compressive strength vs age" \
-  --x age_day --y compressive_strength_MPa --fit
+python3 -B scripts/render.py --input examples/demo_case.json --output /tmp/out_demo \
+  --case-id demo-u01 --title "Synthetic demo: biomarker comparison across treatment groups"
+```
 
-# 示例 2：分类 × 数值的分组比较（Iris / Wine 风格）
-python3 -B scripts/render.py --input cases/iris_case.json --output /tmp/out_iris \
-  --case-id iris-u01 --title "Iris morphological comparison across species" \
-  --group class --significance
+通用的真实案例调用形式（把路径替换为 case 的数据文件或数据库）：
 
-# 示例 3：最小 CSV
-python3 -B scripts/render.py --input data.csv --output /tmp/out_csv \
-  --case-id demo-01 --title "Demo"
-
-# 示例 4：SQLite 输入
-python3 -B scripts/render.py --input data.sqlite --output /tmp/out_db \
-  --case-id demo-02 --title "SQLite demo" --table measurements
+```bash
+python3 -B scripts/render.py --input <table-or-case.json|db.sqlite> --output /app/output \
+  --case-id <real-case-id> --title "<figure title>" \
+  [--x <col> --y <col> --fit] [--group <col> --significance] \
+  [--width single|double|<n>mm|...] [--table <name>] [--sql "SELECT ..."] \
+  [--task-file <task.md>]
 ```
 
 示意输出（在 `<outdir>` 下）：`figure.pdf`、`figure.png`、`result.json`、
-`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`（可编辑的绘图代码副本）。
-本示例仅为示意，不冒充正式结果。
+`quality_report.json`、`provenance.json`、`caption.txt`、`plot_code.py`、
+`data_snapshot.csv`、`source_snapshot.csv`（CSV 输入）、`rules.json`、
+`run_log.jsonl`。完整示意片段见 `examples/README.md`；本示例仅为示意，不冒充正式结果。
 
 ## 输出说明
 
@@ -87,9 +87,22 @@ python3 -B scripts/render.py --input data.sqlite --output /tmp/out_db \
 | `provenance.json` | 输入路径、源 sha256、规则、配色 |
 | `caption.txt` | 可投稿的图注（说明误差定义与样本量） |
 | `plot_code.py` | 生成该图的可编辑绘图代码（render.py 副本，sha256 记录在 quality_report/result.json） |
+| `data_snapshot.csv` | 分析所用表快照（清洗/类型转换后实际参与统计的逐行数值，可据此重算全部统计量；sha256 记入 result/quality_report/rules） |
+| `source_snapshot.csv` | CSV 输入的原始字节副本（SQLite 输入不复制库文件，改为记录源库 sha256 + 表/查询，见 `database` 字段） |
+| `rules.json` | 本次实际应用的规则表：图型选择、列角色、数据策略（缺失/重复/非有限值）、统计口径、配色与栏宽、可读性结果 |
+| `run_log.jsonl` | 确定性（无时间戳）逐步运行日志：8 步的输入/选型/导出/自检/证据/契约回填记录与关键 sha256（自身 sha256 写入 result.json） |
 | `readability_check`（字段） | 机器可核验可读性审计：坐标有限、标签齐全、最小字号、配色亮度对比、PDF 字体嵌入（无 Type-3）、PNG 300 dpi、缺字告警；失败项诚实列出 |
 
+## 可复用资源
+
+- `palette.json`：Okabe-Ito 色盲安全配色的固定顺序、灰度安全约束与禁用项（与 `render.py` 的 `OKABE` 顺序一致）。
+- `selfcheck.py`：纯标准库输出目录自查脚本（产物齐全、严格 JSON、契约字段记录、记录哈希一致、PNG 300 dpi、PDF 无 Type-3、run_log 结构）。
+- `examples/`：可直接运行的最小示例（合成数据 + case JSON + 示意输出说明）。
+- `rules.json` / `run_log.jsonl` / `data_snapshot.csv`：每次运行自动生成的规则表、日志与数据快照，可被其它工具复用做独立复算。
+
 ## 自查方法（可核验性）
+
+0. **一键自查**：`python3 -B selfcheck.py <outdir>`（纯标准库；全部通过退出码 0，任一项失败退出码 1 并列出失败项）。
 
 1. **确定性**：同一输入跑两次，`figure.pdf` 的 sha256 必须逐字节一致。
 2. **严格 JSON**：`result.json` 必须可解析且不含 `NaN`/`Infinity`。
@@ -104,6 +117,12 @@ python3 -B scripts/render.py --input data.sqlite --output /tmp/out_db \
 
 - 必装：`numpy`、`pandas`、`matplotlib`（`Agg` 后端，无 GUI 依赖）。
 - 可选：`scipy`（缺失时 Pearson r 回退 `numpy.corrcoef`、显著性检验跳过，不崩溃）。
+- `selfcheck.py` 仅用 Python 标准库；`examples/` 无需额外依赖。
+- 版本：SKILL.md frontmatter 与渲染器 docstring 同步维护（当前 1.9.0）；提交包只含纯文本
+  文件（≤50 个、单文件 ≤500 KB、无符号链接），运行期产物由 render.py 现场生成。
+- 维护：单进程、无外部服务/网络调用；排查顺序为先跑 `selfcheck.py <outdir>` 看失败项，
+  再对照 `rules.json` / `run_log.jsonl` 与 `quality_report.json` 定位步骤；数据/接口变更时
+  同步更新 `examples/` 与 `palette.json`。
 
 ## 限制与失败处理
 
